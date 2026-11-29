@@ -34,6 +34,14 @@ const ScheduleEngine = {
     return sundays;
   },
 
+  // 主餐週次：每月只在「一個」主日排主餐。預設第 1 週，mealWeeks 只放例外，例如 { '2027-02': 2 }
+  isMealSunday(sunday, mealWeeks) {
+    const key = this.formatDate(sunday).slice(0, 7);
+    const w = parseInt(mealWeeks && mealWeeks[key], 10);
+    const target = w >= 1 && w <= 5 ? w : 1;
+    return Math.ceil(new Date(sunday).getDate() / 7) === target;
+  },
+
   _getSkillAvgUsage(state, members, posId) {
     const skilledMembers = members.filter(m => state.memberSkills[m.id]?.has(posId));
     if (skilledMembers.length === 0) return 0;
@@ -50,6 +58,7 @@ const ScheduleEngine = {
       effectiveMemberPositions = [],
       dbData = {},
       roleSettings = {},
+      mealWeeks = {},
     } = params;
 
     const currentQuarterStr = `${year}-Q${quarter}`;
@@ -106,6 +115,7 @@ const ScheduleEngine = {
       memberSkills: {},
       memberGroups: {}, 
       openingWeek: {}, 
+      mealWeeks, 
     };
 
     this._prepareData(state, clonedMembers, effectiveMemberPositions, sundays, positions);
@@ -124,7 +134,7 @@ const ScheduleEngine = {
         totalWeeks: sundays.length,
         dateStr: this.formatDate(sunday),
         dailyAssignments: {},
-        availableSlots: this._createAvailableSlots(sunday, positions, roleSettings),
+        availableSlots: this._createAvailableSlots(sunday, positions, roleSettings, mealWeeks),
       };
 
       this._runSchedulingPipeline(state, context, clonedMembers, specialIds);
@@ -155,11 +165,11 @@ const ScheduleEngine = {
       }
 
       if (m.availability_status === '一季一次') {
-          // 這位同工「真的有位子可排」的崗位（暫停的崗位不算；主餐只在每月第一個主日有位子）
+          // 這位同工「真的有位子可排」的崗位（暫停的崗位不算；主餐每月只在指定的那一週有位子，預設第一週）
           const mySkillPos = positions.filter(p => state.memberSkills[m.id].has(p.id));
           const hasSlotOnWeek = (sunday) => mySkillPos.some(p => {
               const name = String(p.name || '').trim();
-              if (name === '主餐' && sunday.getDate() > 7) return false;
+              if (name === '主餐' && !this.isMealSunday(sunday, state.mealWeeks)) return false;
               return (p.max_people || 0) > 0;
           });
 
@@ -185,9 +195,9 @@ const ScheduleEngine = {
     });
   },
 
-  _createAvailableSlots(sunday, positions, roleSettings) {
+  _createAvailableSlots(sunday, positions, roleSettings, mealWeeks = {}) {
     const slots = [];
-    const isFirstSunday = sunday.getDate() <= 7;
+    const isMealSunday = this.isMealSunday(sunday, mealWeeks);
     
     sessionsToSchedule.forEach((sess) => {
       positions.forEach((p) => {
@@ -196,7 +206,7 @@ const ScheduleEngine = {
 
         const needed = roleSettings[roleName] !== undefined ? roleSettings[roleName] : p.max_people || 0;
         if (needed <= 0) return;
-        if (roleName === '主餐' && !isFirstSunday) return;
+        if (roleName === '主餐' && !isMealSunday) return;
         
         slots.push({ session: sess, roleName: roleName, posId: p.id, needed: needed, assigned: [] });
       });

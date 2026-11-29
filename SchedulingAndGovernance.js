@@ -21,6 +21,36 @@ const CORE_POSITIONS = ['司會', '執事輪值', 'PPT'];
 // 崗位是否「啟用中」（沒有填的舊資料一律當作啟用）
 const isPosActive = (p) => p.is_active !== false;
 
+// ===== 主餐週次設定（每月只選一週；預設第 1 週，只存例外）=====
+const MEAL_SYSTEM_NAME = 'SYSTEM_MAINMEAL_WEEKS'; // 存放各季主餐週次例外（沿用 member_quarter_settings，不用改資料表）
+const getMealWeek = (mealWeeks, dateStr) => {
+    const w = parseInt(mealWeeks && mealWeeks[String(dateStr).slice(0, 7)], 10);
+    return w >= 1 && w <= 5 ? w : 1;
+};
+const isMealDateStr = (mealWeeks, dateStr) => Math.ceil(parseInt(String(dateStr).slice(8, 10), 10) / 7) === getMealWeek(mealWeeks, dateStr);
+// 資料庫 → { '2027-02': 2 }
+const parseMealWeeks = (raw) => {
+    const out = {};
+    const arr = Array.isArray(raw) ? raw : safeParseJSON(raw, []);
+    (Array.isArray(arr) ? arr : []).forEach(r => { const w = parseInt(r && r.w, 10); if (r && r.m && w >= 1 && w <= 5) out[r.m] = w; });
+    return out;
+};
+// { '2027-02': 2 } → 資料庫（只存例外，第 1 週不存）
+const serializeMealWeeks = (mealWeeks) => Object.entries(mealWeeks || {}).filter(([, w]) => parseInt(w, 10) > 1).map(([m, w]) => ({ m, w: parseInt(w, 10) }));
+// 從已發布班表推出實際主餐週次：已排的資料優先，舊班表不會被新設定改動
+const inferMealWeeksFromSchedule = (schedules) => {
+    const out = {};
+    (schedules || []).forEach(x => { if (x && x.p === '主餐' && x.d) out[String(x.d).slice(0, 7)] = Math.ceil(parseInt(String(x.d).slice(8, 10), 10) / 7); });
+    return out;
+};
+
+// 讀取某一季已存的主餐週次例外
+const loadMealWeeks = (members, qsList, quarterStr) => {
+    const mem = (members || []).find(m => m.name === MEAL_SYSTEM_NAME);
+    const row = mem && (qsList || []).find(q => q.member_id === mem.id && q.quarter === quarterStr);
+    return row ? parseMealWeeks(row.unavailable_dates) : {};
+};
+
 // 自訂崗位固定排序順序
 const POSITION_ORDER = ['司會', '執事輪值', '接待', '收奉獻', '主餐', 'PPT', '新朋友關懷'];
 const sortPositions = (positions) => {
@@ -69,6 +99,7 @@ const SchedulingAndGovernance = ({ session, goBack, goToMembers, goToInsights, s
     const [newPosMin, setNewPosMin] = useState(1);
     const [newPosMax, setNewPosMax] = useState(1);
     const [deleteTarget, setDeleteTarget] = useState(null);
+    const [mealWeeks, setMealWeeks] = useState({}); // 主餐週次例外 { '2027-02': 2 }，沒填的月份＝第 1 週
     const [isDeletingPosition, setIsDeletingPosition] = useState(false);
     // -------------------------
 
@@ -122,6 +153,7 @@ const SchedulingAndGovernance = ({ session, goBack, goToMembers, goToInsights, s
                     members: members || [], positions: positions.filter(isPosActive), allPositions: positions, memberPositions: memberPositions || [], 
                     existingSchedules: [], memberQuarterSettings: quarterSettings || []
                 });
+                setMealWeeks(loadMealWeeks(members, quarterSettings, currentQuarterStr));
             } catch (err) { setErrorMsg('讀取資料庫失敗。請確保網路連線。'); } 
             finally { setIsLoading(false); }
         };
@@ -179,6 +211,28 @@ const SchedulingAndGovernance = ({ session, goBack, goToMembers, goToInsights, s
         setEditPositions(updated);
     };
 
+    // 這一季的所有主日（YYYY-MM-DD）
+    const getQuarterSundayStrs = () => {
+        const E = window.ScheduleEngine;
+        if (E) return E.getSundaysInQuarter(year, quarter).map(d => E.formatDate(d));
+        return (getSundaysInQuarter(`${year}-Q${quarter}`) || []).map(d => String(d).slice(0, 10));
+    };
+
+    // 儲存某一季的主餐週次（只存例外；用 SYSTEM_ 成員存放，沿用 member_quarter_settings）
+    const saveMealWeeks = async (quarterStr, weeks) => {
+        let mem = dbData.members.find(m => m.name === MEAL_SYSTEM_NAME);
+        if (!mem) {
+            const { data: newMem, error: insErr } = await supabase.from('members').insert({ name: MEAL_SYSTEM_NAME }).select();
+            if (insErr) throw insErr;
+            mem = newMem[0];
+            setDbData(prev => ({ ...prev, members: [...prev.members, mem] }));
+        }
+        const { error } = await supabase.from('member_quarter_settings').upsert({
+            member_id: mem.id, quarter: quarterStr, unavailable_dates: serializeMealWeeks(weeks), availability_status: '系統設定檔'
+        }, { onConflict: 'member_id, quarter' });
+        if (error) throw error;
+    };
+
     const handleSavePositions = async () => {
         setIsSavingPositions(true);
         try {
@@ -199,6 +253,8 @@ const SchedulingAndGovernance = ({ session, goBack, goToMembers, goToInsights, s
 
             const sortedData = sortPositions(data);
             setDbData(prev => ({ ...prev, positions: sortedData.filter(isPosActive), allPositions: sortedData }));
+            try { await saveMealWeeks(currentQuarterStr, mealWeeks); }
+            catch (mealErr) { throw new Error('主餐週次儲存失敗：' + mealErr.message); }
             setIsPositionsPanelOpen(false);
             setToastMessage('儲存成功');
             setShowSuccessToast(true);
@@ -316,14 +372,15 @@ const SchedulingAndGovernance = ({ session, goBack, goToMembers, goToInsights, s
 
     const runAutoSchedule = () => {
         const targetQuarterStr = `${year}-Q${quarter}`;
-        const hasQuarterData = dbData.memberQuarterSettings.some(s => s.quarter === targetQuarterStr);
+        const sysIds = new Set(dbData.members.filter(m => (m.name || '').startsWith('SYSTEM_')).map(m => m.id)); // 系統設定檔不算同工資料
+        const hasQuarterData = dbData.memberQuarterSettings.some(s => s.quarter === targetQuarterStr && !sysIds.has(s.member_id));
         if (!hasQuarterData) { setErrorMsg(`⚠️ 「同工資料中心」建立【${targetQuarterStr.replace('-','')}】季度資料，再進行預排！`); return; }
 
         setIsLoading(true);
         setTimeout(() => {
             try {
                 if (window.ScheduleEngine) {
-                    const params = { year, quarter, effectiveMembers, effectiveMemberPositions, dbData };
+                    const params = { year, quarter, effectiveMembers, effectiveMemberPositions, dbData, mealWeeks };
                     const draft = window.ScheduleEngine.generate(params);
                     setGeneratedDraft(draft);
                     setUndoStack([]); 
@@ -362,6 +419,9 @@ const SchedulingAndGovernance = ({ session, goBack, goToMembers, goToInsights, s
             // 暫停的崗位：只有「這季班表真的有排人」才顯示，避免舊資料在重新發布時消失
             const usedPosNames = new Set((activeSchedules || []).map(s => s.p));
             const visiblePData = pData.filter(p => isPosActive(p) || usedPosNames.has((p.name || '').trim()));
+            // 主餐週次：已發布班表以「實際排的日期」為準，其次才是這季儲存的設定，都沒有＝舊規則（第 1 週）
+            const queryMealWeeks = { ...loadMealWeeks(mData, qsData, targetQuarter), ...inferMealWeeksFromSchedule(activeSchedules) };
+            setMealWeeks(queryMealWeeks);
 
             setDbData({ 
                 members: mData || [], positions: visiblePData, allPositions: pData, memberPositions: mpData || [], 
@@ -399,7 +459,7 @@ const SchedulingAndGovernance = ({ session, goBack, goToMembers, goToInsights, s
                     visiblePData.forEach(pos => {
                         const posName = (pos.name || '').trim();
                         if (!posName) return;
-                        if (posName === '主餐' && sunday.getDate() > 7) return; 
+                        if (posName === '主餐' && !isMealDateStr(queryMealWeeks, dateStr)) return; 
 
                         // ==========================================
                         // [修改區塊]：優先使用歷史排班的人數，若歷史完全無資料才 fallback 使用當前全域設定
@@ -1055,6 +1115,7 @@ const SchedulingAndGovernance = ({ session, goBack, goToMembers, goToInsights, s
             }, { onConflict: 'member_id, quarter' });
 
             if (qsErr) throw qsErr;
+            await saveMealWeeks(`${year}-Q${quarter}`, mealWeeks);
             setToastMessage('儲存成功');
             setShowSuccessToast(true); setTimeout(() => setShowSuccessToast(false), 3000);
         } catch (err) { setErrorMsg('儲存失敗：' + err.message); } 
@@ -1251,6 +1312,36 @@ const SchedulingAndGovernance = ({ session, goBack, goToMembers, goToInsights, s
                             );
                         })}
                     </div>
+
+                    {/* 主餐週次：只有主餐崗位有這個設定，每月只選一週 */}
+                    {editPositions.some(p => (p.name || '').trim() === '主餐') && (() => {
+                        const byMonth = {};
+                        getQuarterSundayStrs().forEach(d => {
+                            const key = d.slice(0, 7);
+                            if (!byMonth[key]) byMonth[key] = new Set();
+                            byMonth[key].add(Math.ceil(parseInt(d.slice(8, 10), 10) / 7));
+                        });
+                        return (
+                            <div className="pt-4 border-t border-slate-100">
+                                <div className="text-[13px] font-bold text-slate-500 mb-2">主餐週次（{year}年第{quarter}季）</div>
+                                <div className="flex flex-wrap items-center gap-3">
+                                    {Object.keys(byMonth).sort().map(key => (
+                                        <label key={key} className="flex items-center gap-2 text-sm font-bold text-slate-700">
+                                            {parseInt(key.slice(5), 10)} 月
+                                            <select
+                                                value={getMealWeek(mealWeeks, key + '-01')}
+                                                onChange={e => setMealWeeks(prev => ({ ...prev, [key]: parseInt(e.target.value, 10) }))}
+                                                className="bg-white border border-slate-200 rounded-lg px-2 py-2 text-sm font-bold text-slate-900 outline-none focus:border-indigo-500 shadow-sm"
+                                            >
+                                                {[...byMonth[key]].sort().map(w => <option key={w} value={w}>第 {w} 週</option>)}
+                                            </select>
+                                        </label>
+                                    ))}
+                                </div>
+                                <p className="text-xs text-slate-400 mt-2">每月主餐只排一週，預設第 1 週；例外月份再改。修改後需重新預排才會生效，已發布的班表不受影響。</p>
+                            </div>
+                        );
+                    })()}
 
                     {/* 新增崗位 */}
                     <div className="pt-4 border-t border-slate-100">
