@@ -253,8 +253,12 @@ const SchedulingAndGovernance = ({ session, goBack, goToMembers, goToInsights, s
 
             const sortedData = sortPositions(data);
             setDbData(prev => ({ ...prev, positions: sortedData.filter(isPosActive), allPositions: sortedData }));
-            try { await saveMealWeeks(currentQuarterStr, mealWeeks); }
-            catch (mealErr) { throw new Error('主餐週次儲存失敗：' + mealErr.message); }
+            // 只在這一季已有同工資料時才存主餐週次；否則會讓一個空的季度出現在各頁的季度清單裡（發布時一定會存）
+            const sysIds = new Set(dbData.members.filter(m => (m.name || '').startsWith('SYSTEM_')).map(m => m.id));
+            if (dbData.memberQuarterSettings.some(q => q.quarter === currentQuarterStr && !sysIds.has(q.member_id))) {
+                try { await saveMealWeeks(currentQuarterStr, mealWeeks); }
+                catch (mealErr) { throw new Error('主餐週次儲存失敗：' + mealErr.message); }
+            }
             setIsPositionsPanelOpen(false);
             setToastMessage('儲存成功');
             setShowSuccessToast(true);
