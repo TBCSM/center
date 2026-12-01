@@ -17,6 +17,18 @@ const MemberDataCenter = ({ session, isAdmin, goBack, goToSchedule, goToInsights
         return `${shifted.getFullYear()}-Q${Math.floor(shifted.getMonth() / 3) + 1}`;
     };
 
+    // 不可排班日只保留「該季」的日期（例如 2026-Q4 只留 10–12 月，2027-Q1 只留 1–3 月）
+    const filterDatesToQuarter = (dates, qStr) => {
+        const arr = Array.isArray(dates) ? dates : [];
+        const m = /^(\d{4})-Q([1-4])$/.exec(qStr || '');
+        if (!m) return arr; // BASE 等非季度，不過濾
+        const y = parseInt(m[1], 10), q = parseInt(m[2], 10);
+        return arr.filter(d => {
+            const p = String(d).split('-');
+            return parseInt(p[0], 10) === y && Math.ceil(parseInt(p[1], 10) / 3) === q;
+        });
+    };
+
     const FINAL_STATUS_OPTIONS = [...new Set([
         ...(STATUS_OPTIONS || []), 
         '穩定服事', 
@@ -388,7 +400,7 @@ const MemberDataCenter = ({ session, isAdmin, goBack, goToSchedule, goToInsights
             preferred_session: settings.preferred_session ?? '第一堂',
             availability_status: settings.availability_status ?? '穩定服事', 
             dual_service_pref: settings.dual_service_pref ?? '',
-            unavailable_dates: safeDates, 
+            unavailable_dates: filterDatesToQuarter(safeDates, viewQuarter), 
             unavailable_weeks: safeUnavailableWeeks,
             newcomer_rule: settings.newcomer_rule ?? ''
         });
@@ -466,7 +478,7 @@ const MemberDataCenter = ({ session, isAdmin, goBack, goToSchedule, goToInsights
                 await supabase.from('member_quarter_settings').upsert({
                     member_id: memberId, quarter: viewQuarter, preferred_session: formData.preferred_session,
                     availability_status: formData.availability_status, dual_service_pref: finalDualPref,
-                    newcomer_rule: parsedNewcomerRule, unavailable_dates: formData.unavailable_dates,
+                    newcomer_rule: parsedNewcomerRule, unavailable_dates: filterDatesToQuarter(formData.unavailable_dates, viewQuarter),
                     unavailable_weeks: formData.unavailable_weeks || []
                 }, { onConflict: 'member_id, quarter' });
             }
@@ -835,6 +847,7 @@ const MemberDataCenter = ({ session, isAdmin, goBack, goToSchedule, goToInsights
                                     try { const p = JSON.parse(settings.unavailable_weeks); safeUnavailableWeeks = Array.isArray(p) ? p : []; } catch(err) {}
                                 }
                                 
+                                safeDates = filterDatesToQuarter(safeDates, viewQuarter);
                                 const systemBlockedDates = [];
                                 if (safeUnavailableWeeks.length > 0) {
                                     const sundays = getSundaysInQuarter(viewQuarter);
